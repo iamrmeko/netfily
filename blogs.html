@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Candlestick Pattern Detector — Overlay Demo</title>
+  <!-- Lightweight Charts for rendering candles -->
+  <script src="https://unpkg.com/lightweight-charts/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    :root{--bg:#fff;--muted:#444;--accent:#f6c300}
+    body{margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--muted)}
+    .wrap{max-width:1100px;margin:18px auto;padding:18px}
+    header{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+    input,select,button{font-size:14px;padding:8px;border-radius:8px;border:1px solid rgba(0,0,0,0.08)}
+    button{background:var(--accent);border:none;color:#111;font-weight:700}
+    .row{display:flex;gap:8px;align-items:center}
+    #chart{height:520px;border-radius:8px;overflow:hidden}
+    .list{margin-top:12px}
+    .pattern{padding:8px;border-radius:8px;background:#fffef2;border:1px solid rgba(0,0,0,0.04);margin-bottom:6px}
+    .muted{color:#777;font-size:13px}
+    .small{font-size:13px}
+    footer{margin-top:12px;color:#777}
+    @media(max-width:880px){.row{flex-direction:column;align-items:stretch}} 
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div style="font-weight:800;font-size:18px">Candle Pattern Detector</div>
+      <div class="muted small">Real-time Binance KLines • Pattern detection • Overlay markers</div>
+    </header>
+
+    <div class="row" style="margin-bottom:12px">
+      <label class="small">Symbol</label>
+      <input id="symbol" type="text" value="btcusdt" style="text-transform:lowercase" />
+      <label class="small">Interval</label>
+      <select id="interval">
+        <option value="1m">1m</option>
+        <option value="3m">3m</option>
+        <option value="5m">5m</option>
+        <option value="15m">15m</option>
+        <option value="1h">1h</option>
+        <option value="4h">4h</option>
+        <option value="1d">1d</option>
+      </select>
+      <button id="start">Start</button>
+      <button id="stop" style="background:#ddd;color:#111">Stop</button>
+      <button id="bookmarklet" style="background:#fff;border:1px solid rgba(0,0,0,0.06)">Get Binance Overlay Bookmarklet</button>
+    </div>
+
+    <div id="chart" role="img" aria-label="candlestick chart"></div>
+
+    <div class="list">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong>Detected patterns (live)</strong>
+        <div class="muted small">Click a marker on the chart to jump to pattern details.</div>
+      </div>
+      <div id="patterns"></div>
+    </div>
+
+    <footer>
+      Note: This demo connects to Binance public streams. To overlay onto Binance UI you can use the generated bookmarklet that opens this tool in a floating window with the same symbol — the demo does not inject into Binance pages or modify them.
+    </footer>
+  </div>
+
+  <script>
+    // ======= Utilities =======
+    const $ = id => document.getElementById(id);
+
+    function parseIntervalToMs(interval){
+      // supports 1m,3m,5m,15m,1h,4h,1d
+      const n = parseInt(interval,10);
+      if(interval.endsWith('m')) return n*60*1000;
+      if(interval.endsWith('h')) return n*60*60*1000;
+      if(interval.endsWith('d')) return n*24*60*60*1000;
+      return 60*1000;
+    }
+
+    // ======= Chart setup (Lightweight Charts) =======
+    const chart = LightweightCharts.createChart(document.getElementById('chart'), {
+      layout: { background: { color: '#ffffff' }, textColor: '#333' },
+      grid: { vertLines: { visible: false }, horzLines: { visible: true }},
+      timeScale: { timeVisible: true, secondsVisible: false }
+    });
+    const candleSeries = chart.addCandlestickSeries({
+      upColor: '#26a69a', downColor: '#ef5350', borderVisible: false, wickUpColor: '#26a69a', wickDownColor: '#ef5350'
+    });
+
+    // markers will be applied to candleSeries via setMarkers
+
+    // ======= Data handling =======
+    let ws = null;
+    let running = false;
+    let klines = []; // array of {time, open, high, low, close}
+
+    async function fetchHistorical(symbol, interval, limit=500){
+      // Binance Klines REST endpoint
+      const url = `https://api.binance.com/api/v3/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`;
+      const resp = await fetch(url);
+      if(!resp.ok) throw new Error('Failed to fetch historical klines');
+      const data = await resp.json();
+      // convert to lightweight format
+      return data.map(d=>({ time: Math.floor(d[0]/1000), open: parseFloat(d[1]), high: parseFloat(d[2]), low: parseFloat(d[3]), close: parseFloat(d[4]) }));
+    }
+
+    function startWebSocket(symbol, interval){
+      const stream = `${symbol}@kline_${interval}`;
+      const url = `wss://stream.binance.com:9443/ws/${stream}`;
+      ws = new WebSocket(url);
+      ws.onopen = ()=> console.log('ws open', url);
+      ws.onmessage = e => {
+        try{
+          const msg = JSON.parse(e.data);
+          const k = msg.k; // kline object
+          const cand = { time: Math.floor(k.t/1000), open: parseFloat(k.o), high: parseFloat(k.h), low: parseFloat(k.l), close: parseFloat(k.c) };
+          // update local klines array: replace last if same time, else push
+          const last = klines[klines.length-1];
+          if(last && last.time === cand.time) { klines[klines.length-1] = cand; }
+          else { klines.push(cand); if(klines.length>2000) klines.shift(); }
+          candleSeries.setData(klines);
+          detectPatternsAndMark();
+        }catch(err){ console.error(err); }
+      };
+      ws.onclose = ()=> console.log('ws closed');
+      ws.onerror = (e)=> console.error('ws error', e);
+    }
+
+    function stopWebSocket(){ if(ws){ ws.close(); ws = null; } }
+
+    // ======= Simple candlestick pattern detectors =======
+    // These are heuristic detectors (not ML). They detect common patterns on the last 1-3 candles.
+
+    function isDoji(candle){
+      const body = Math.abs(candle.close - candle.open);
+      const range = candle.high - candle.low;
+      if(range === 0) return false;
+      return (body / range) < 0.1; // body much smaller than range
+    }
+
+    function isHammer(c){
+      // small body near top, long lower wick
+      const body = Math.abs(c.close - c.open);
+      const upperWick = c.high - Math.max(c.open,c.close);
+      const lowerWick = Math.min(c.open,c.close) - c.low;
+      return (body < (upperWick + lowerWick) * 0.6) && (lowerWick > body*1.5) && (upperWick < body*0.6);
+    }
+
+    function isShootingStar(c){
+      const body = Math.abs(c.close - c.open);
+      const upperWick = c.high - Math.max(c.open,c.close);
+      const lowerWick = Math.min(c.open,c.close) - c.low;
+      return (body < (upperWick + lowerWick) * 0.6) && (upperWick > body*1.5) && (lowerWick < body*0.6);
+    }
+
+    function isBullishEngulfing(prev, curr){
+      if(!prev || !curr) return false;
+      const prevRed = prev.close < prev.open;
+      const currGreen = curr.close > curr.open;
+      if(!(prevRed && currGreen)) return false;
+      return (curr.open <= prev.close) && (curr.close >= prev.open);
+    }
+
+    function isBearishEngulfing(prev,curr){
+      if(!prev || !curr) return false;
+      const prevGreen = prev.close > prev.open;
+      const currRed = curr.close < curr.open;
+      if(!(prevGreen && currRed)) return false;
+      return (curr.open >= prev.close) && (curr.close <= prev.open);
+    }
+
+    // wrapper that scans klines and returns patterns
+    function scanPatterns(data){
+      const patterns = [];
+      for(let i=0;i<data.length;i++){
+        const c = data[i];
+        const prev = data[i-1];
+        // check doji
+        if(isDoji(c)) patterns.push({time:c.time, type:'Doji', desc:'Small body — indecision.'});
+        if(isHammer(c)) patterns.push({time:c.time, type:'Hammer', desc:'Potential bullish reversal (hammer).'});
+        if(isShootingStar(c)) patterns.push({time:c.time, type:'Shooting Star', desc:'Potential bearish reversal.'});
+        if(prev){
+          if(isBullishEngulfing(prev,c)) patterns.push({time:c.time, type:'Bullish Engulfing', desc:'Bullish engulfing pattern.'});
+          if(isBearishEngulfing(prev,c)) patterns.push({time:c.time, type:'Bearish Engulfing', desc:'Bearish engulfing pattern.'});
+        }
+      }
+      return patterns;
+    }
+
+    // ======= Marking on chart & UI =======
+    let lastMarkers = [];
+
+    function detectPatternsAndMark(){
+      const patterns = scanPatterns(klines.slice(-200)); // scan last 200
+      // convert to markers for LightweightCharts
+      const markers = patterns.map(p=>{
+        const isBullish = ['Hammer','Bullish Engulfing'].includes(p.type);
+        return { time: p.time, position: isBullish ? 'belowBar' : 'aboveBar', color: isBullish ? '#2ecc71' : '#e74c3c', shape: 'arrowUp', text: p.type };
+      });
+      // adjust shapes by type
+      markers.forEach(m=>{
+        if(m.text === 'Doji') m.shape='circle';
+        if(m.text === 'Shooting Star') { m.shape='arrowDown'; m.position='aboveBar'; }
+        if(m.text === 'Bullish Engulfing') { m.shape='arrowUp'; m.position='belowBar'; }
+        if(m.text === 'Bearish Engulfing') { m.shape='arrowDown'; m.position='aboveBar'; }
+      });
+      lastMarkers = markers;
+      candleSeries.setMarkers(markers);
+
+      // update side list
+      const container = $('patterns'); container.innerHTML='';
+      patterns.slice().reverse().slice(0,50).forEach(p=>{
+        const d = document.createElement('div'); d.className='pattern'; d.innerHTML = `<strong>${p.type}</strong> — <span class="muted">${new Date(p.time*1000).toLocaleString()}</span><div class="small">${p.desc}</div>`;
+        d.addEventListener('click', ()=>{ chart.timeScale().scrollToPosition(0); chart.timeScale().scrollToRealTime(); chart.timeScale().setVisibleRange({ from: p.time- (parseIntervalToMs($('interval').value)/1000)*30, to: p.time + (parseIntervalToMs($('interval').value)/1000)*5 }); });
+        container.appendChild(d);
+      });
+    }
+
+    // ======= Main controls =======
+    $('start').addEventListener('click', async ()=>{
+      const symbol = $('symbol').value.trim().toLowerCase();
+      const interval = $('interval').value;
+      if(!symbol) return alert('Enter symbol (e.g. btcusdt)');
+      try{
+        running = true;
+        $('start').disabled = true;
+        $('stop').disabled = false;
+        // fetch historical
+        klines = await fetchHistorical(symbol, interval, 1000);
+        candleSeries.setData(klines);
+        detectPatternsAndMark();
+        // start ws
+        const binSymbol = symbol.toLowerCase();
+        startWebSocket(binSymbol, interval);
+      }catch(err){ alert('Failed to start: ' + err.message); $('start').disabled = false; }
+    });
+
+    $('stop').addEventListener('click', ()=>{
+      running = false; $('start').disabled = false; $('stop').disabled = true; stopWebSocket();
+    });
+
+    // bookmarklet: opens this tool in a floating window and tries to fill symbol from Binance URL
+    $('bookmarklet').addEventListener('click', ()=>{
+      const code = `javascript:(()=>{const s=window.location.pathname.match(/\/en\/trade\/(.+_)?([A-Za-z0-9]+)_[A-Za-z0-9]+/);let symbol=prompt('Enter symbol (e.g. BTCUSDT)')||'';window.open('about:blank','_blank','width=1000,height=700').document.write('\x3Ciframe src="'+location.origin+'/" style="border:none;width:100%;height:100%"\x3E\x3C/iframe\x3E');})();`;
+      // show simple instructions and copy to clipboard
+      const txt = `Copy this bookmarklet and paste into a new browser bookmark's URL field:\n\n${code}`;
+      prompt('Bookmarklet code (copy):', code);
+    });
+
+    // initialize UI state
+    $('stop').disabled = true;
+
+    // Small UX: update markers when window gains focus (in case data changed)
+    window.addEventListener('focus', ()=>{ if(klines.length) detectPatternsAndMark(); });
+
+    // OPTIONAL: If you'd like to run an ML model (TensorFlow.js) to detect more complex patterns,
+    // we can add a small TensorFlow.js model loader and inference pipeline. This demo uses heuristics.
+
+  </script>
+</body>
+</html>
